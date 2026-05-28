@@ -1,7 +1,6 @@
 require('dotenv').config();
 const express = require('express');
-const Database = require('better-sqlite3');
-const crypto = require('crypto');
+const initSqlJs = require('sql.js');
 const path = require('path');
 const fs = require('fs');
 const { Client, GatewayIntentBits, SlashCommandBuilder, REST, Routes } = require('discord.js');
@@ -9,27 +8,61 @@ const { Client, GatewayIntentBits, SlashCommandBuilder, REST, Routes } = require
 const app = express();
 app.use(express.json());
 
-const dbPath = process.env.DB_PATH || path.join(__dirname, 'licenses.db');
-const dbDir = path.dirname(dbPath);
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+let db;
+
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'licenses.db');
+
+function saveDB() {
+  if (!db) return;
+  const data = db.export();
+  const buffer = Buffer.from(data);
+  const dir = path.dirname(DB_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.writeFileSync(DB_PATH, buffer);
 }
 
-const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
+async function initDB() {
+  const SQL = await initSqlJs();
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS bindings (
-    license_key TEXT PRIMARY KEY,
-    hwid TEXT NOT NULL,
-    created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now'))
-  )
-`);
+  if (fs.existsSync(DB_PATH)) {
+    const buffer = fs.readFileSync(DB_PATH);
+    db = new SQL.Database(new Uint8Array(buffer));
+  } else {
+    db = new SQL.Database();
+  }
 
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok' });
-});
+  db.run(`
+    CREATE TABLE IF NOT EXISTS bindings (
+      license_key TEXT PRIMARY KEY,
+      hwid TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    )
+  `);
+  saveDB();
+  console.log('Database initialized');
+}
+
+function dbGet(sql, params = []) {
+  const stmt = db.prepare(sql);
+  if (params.length > 0) stmt.bind(params);
+  if (stmt.step()) {
+    const row = stmt.getAsObject();
+    stmt.free();
+    return row;
+  }
+  stmt.free();
+  return null;
+}
+
+function dbRun(sql, params = []) {
+  db.run(sql, params);
+  const changes = db.getRowsModified();
+  saveDB();
+  return { changes };
+}
 
 const API_SECRET = process.env.API_SECRET || 'default_secret_change_me';
 
@@ -41,13 +74,17 @@ function requireAuth(req, res, next) {
   next();
 }
 
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
 app.post('/api/check', requireAuth, (req, res) => {
   const { license_key, hwid } = req.body;
   if (!license_key || !hwid) {
     return res.status(400).json({ error: 'Missing license_key or hwid' });
   }
 
-  const row = db.prepare('SELECT * FROM bindings WHERE license_key = ?').get(license_key);
+  const row = dbGet('SELECT * FROM bindings WHERE license_key = ?', [license_key]);
 
   if (!row) {
     return res.json({ bound: false, allowed: true });
@@ -66,7 +103,7 @@ app.post('/api/bind', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Missing license_key or hwid' });
   }
 
-  const existing = db.prepare('SELECT * FROM bindings WHERE license_key = ?').get(license_key);
+  const existing = dbGet('SELECT * FROM bindings WHERE license_key = ?', [license_key]);
 
   if (existing) {
     if (existing.hwid === hwid) {
@@ -75,7 +112,7 @@ app.post('/api/bind', requireAuth, (req, res) => {
     return res.json({ success: false, message: 'License already bound to another machine' });
   }
 
-  db.prepare('INSERT INTO bindings (license_key, hwid) VALUES (?, ?)').run(license_key, hwid);
+  dbRun('INSERT INTO bindings (license_key, hwid) VALUES (?, ?)', [license_key, hwid]);
   return res.json({ success: true, message: 'License bound successfully' });
 });
 
@@ -85,7 +122,7 @@ app.post('/api/reset', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Missing license_key' });
   }
 
-  const result = db.prepare('DELETE FROM bindings WHERE license_key = ?').run(license_key);
+  const result = dbRun('DELETE FROM bindings WHERE license_key = ?', [license_key]);
 
   if (result.changes > 0) {
     return res.json({ success: true, message: 'HWID reset successfully' });
@@ -95,7 +132,7 @@ app.post('/api/reset', requireAuth, (req, res) => {
 
 app.get('/api/lookup/:license_key', requireAuth, (req, res) => {
   const { license_key } = req.params;
-  const row = db.prepare('SELECT * FROM bindings WHERE license_key = ?').get(license_key);
+  const row = dbGet('SELECT * FROM bindings WHERE license_key = ?', [license_key]);
 
   if (!row) {
     return res.json({ found: false });
@@ -105,9 +142,6 @@ app.get('/api/lookup/:license_key', requireAuth, (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
 
 // Discord Bot
 const client = new Client({
@@ -130,7 +164,7 @@ client.on('interactionCreate', async (interaction) => {
     const licenseKey = interaction.options.getString('license_key');
 
     try {
-      const result = db.prepare('DELETE FROM bindings WHERE license_key = ?').run(licenseKey);
+      const result = dbRun('DELETE FROM bindings WHERE license_key = ?', [licenseKey]);
 
       if (result.changes > 0) {
         await interaction.reply(`HWID reset for license \`${licenseKey}\`. The license can now be used on a new machine.`);
@@ -149,7 +183,7 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     const licenseKey = interaction.options.getString('license_key');
-    const row = db.prepare('SELECT * FROM bindings WHERE license_key = ?').get(licenseKey);
+    const row = dbGet('SELECT * FROM bindings WHERE license_key = ?', [licenseKey]);
 
     if (!row) {
       await interaction.reply(`No binding found for license \`${licenseKey}\`.`);
@@ -164,8 +198,17 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 const token = process.env.DISCORD_TOKEN;
-if (token) {
-  client.login(token);
-} else {
-  console.log('No DISCORD_TOKEN set, bot not started');
-}
+
+(async () => {
+  await initDB();
+
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+
+  if (token) {
+    client.login(token);
+  } else {
+    console.log('No DISCORD_TOKEN set, bot not started');
+  }
+})();
