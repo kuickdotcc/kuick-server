@@ -198,9 +198,47 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 const token = process.env.DISCORD_TOKEN;
+const clientId = process.env.DISCORD_CLIENT_ID;
+
+async function registerCommands() {
+  if (!token || !clientId) {
+    console.log('Missing DISCORD_TOKEN or DISCORD_CLIENT_ID, skipping command registration');
+    return;
+  }
+
+  const commands = [
+    new SlashCommandBuilder()
+      .setName('resethwid')
+      .setDescription('Reset HWID binding for a license')
+      .addStringOption(option =>
+        option.setName('license_key')
+          .setDescription('The license key to reset')
+          .setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName('lookup')
+      .setDescription('Look up HWID binding for a license')
+      .addStringOption(option =>
+        option.setName('license_key')
+          .setDescription('The license key to look up')
+          .setRequired(true)
+      )
+  ].map(cmd => cmd.toJSON());
+
+  const rest = new REST({ version: '10' }).setToken(token);
+
+  try {
+    console.log('Registering slash commands...');
+    await rest.put(Routes.applicationCommands(clientId), { body: commands });
+    console.log('Slash commands registered successfully');
+  } catch (error) {
+    console.error('Failed to register commands:', error);
+  }
+}
 
 (async () => {
   await initDB();
+  await registerCommands();
 
   app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
